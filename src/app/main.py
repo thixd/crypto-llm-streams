@@ -11,6 +11,10 @@ from prometheus_client import Counter, Gauge, Histogram, CONTENT_TYPE_LATEST, ge
 
 from src.ingest.binance_ws import SymbolState, _build_states, _build_streams, _consume
 from src.scheduler.controller import AIMDConfig, AIMDController, AsyncLimiter, LatencyTracker
+from src.summarize.cache import TTLCache
+from src.summarize.llm_client import get_llm_client, LLMClient
+from src.summarize.schema import Summary
+from src.summarize.template import template_summary
 
 
 LATENCY_HIST_MS = Histogram(
@@ -96,6 +100,44 @@ def _env_int(name: str, default: int) -> int:
     return int(os.getenv(name, str(default)))
 
 
+def _env_cache_ttl() -> float:
+    # Read summary cache TTL in seconds to avoid request storms.
+    return float(os.getenv("LLM_CACHE_TTL_SEC", "2.0"))
+
+
+def _feature_snapshot(state: SymbolState, window_sec: float) -> Dict[str, Optional[float]]:
+    # Build a feature dict used by template/LLM summarizers.
+    return {
+        "price": _mid_price(state),
+        "return_1m": _return_1m(state),
+        "spread_bps": _spread_bps(state),
+        "volume_per_sec": _volume_per_sec(state, window_sec),
+        "anomaly": _anomaly_flag(state, window_sec),
+    }
+
+
+async def _summarize(
+    llm_client: Optional[LLMClient],
+    cache: TTLCache,
+    symbol: str,
+    features: Dict[str, Optional[float]],
+    quality: str,
+) -> Summary:
+    # Choose template or LLM summary based on quality and availability.
+    if quality != "L2" or llm_client is None:
+        return template_summary(symbol, features)
+
+    cache_key = f"{symbol}:L2"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    summary = await llm_client.summarize(symbol, features)
+    validated = Summary.model_validate(summary)
+    cache.set(cache_key, validated)
+    return validated
+
+
 def create_app() -> FastAPI:
     # Build the FastAPI app along with background ingest + scheduler tasks.
     app = FastAPI(title="Crypto Summary API", version="0.1.0")
@@ -117,6 +159,8 @@ def create_app() -> FastAPI:
     )
     queue_soft_limit = _env_int("QUEUE_SOFT_LIMIT", 5)
     controller = AIMDController(limiter, latency_tracker, aimd_config, queue_soft_limit)
+    summary_cache = TTLCache(ttl_sec=_env_cache_ttl())
+    llm_client = get_llm_client()
 
     @app.on_event("startup")
     async def _startup() -> None:
@@ -131,6 +175,8 @@ def create_app() -> FastAPI:
         app.state.latency_tracker = latency_tracker
         app.state.aimd_config = aimd_config
         app.state.queue_soft_limit = queue_soft_limit
+        app.state.summary_cache = summary_cache
+        app.state.llm_client = llm_client
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
@@ -164,27 +210,19 @@ def create_app() -> FastAPI:
         try:
             now = time.time()
             stats = state.trades.snapshot(now)
-            mid = _mid_price(state)
-            spread_bps = _spread_bps(state)
-            ret_1m = _return_1m(state)
-            vol_per_sec = _volume_per_sec(state, window_sec)
-            summary_text = None
-            if quality == "L0":
-                summary_text = (
-                    f"{symbol} mid {mid} spread_bps {spread_bps} "
-                    f"return_1m {ret_1m} volume_per_sec {vol_per_sec}"
-                )
+            features = _feature_snapshot(state, window_sec)
+            summary = await _summarize(llm_client, summary_cache, symbol, features, quality)
 
             response = {
                 "symbol": symbol,
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-                "price": mid,
-                "return_1m": ret_1m,
-                "spread_bps": spread_bps,
-                "volume_per_sec": vol_per_sec,
-                "anomaly": _anomaly_flag(state, window_sec),
+                "price": features["price"],
+                "return_1m": features["return_1m"],
+                "spread_bps": features["spread_bps"],
+                "volume_per_sec": features["volume_per_sec"],
+                "anomaly": features["anomaly"],
                 "quality": quality,
-                "summary": summary_text,
+                "summary": summary.model_dump(),
                 "window_sec": window_sec,
                 "trade_count_60s": stats.count,
             }

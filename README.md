@@ -185,8 +185,9 @@ WINDOWS_SEC=60,300
 SLO_P95_MS=200
 CONTROL_INTERVAL_SEC=5
 LLM_ENABLED=true|false
-LLM_TIMEOUT_MS=800
-CACHE_TTL_MS=1500
+LLM_PROVIDER=mock
+LLM_LATENCY_MS=120
+LLM_CACHE_TTL_SEC=2
 ```
 
 ## Evaluation
@@ -267,6 +268,53 @@ python -m src.eval.plot_benchmark --input benchmarks/overload.csv --output bench
 | Burst | AIMD + degrade | TBD | TBD | TBD | TBD |
 
 Benchmark plot output: `benchmarks/overload.png` (generate using the workflow above).
+
+## Milestone D: LLM summarizer (pluggable)
+
+### Summary output contract
+
+The summarizer must return structured JSON validated by Pydantic:
+
+```json
+{
+  "headline": "string",
+  "bullets": ["string"],
+  "risks": ["string"]
+}
+```
+
+### LLM provider selection
+
+- `LLM_ENABLED=true` turns on the LLM path.
+- `LLM_PROVIDER=mock` uses a deterministic mock with configurable latency.
+- `LLM_CACHE_TTL_SEC` caches summaries per symbol to avoid request storms.
+
+### Compare LLM vs template under load
+
+1) Template-only (L0/L2 uses template):
+
+```bash
+LLM_ENABLED=false uvicorn src.app.main:app --port 8000
+```
+
+2) Mock LLM enabled:
+
+```bash
+LLM_ENABLED=true LLM_PROVIDER=mock LLM_LATENCY_MS=120 uvicorn src.app.main:app --port 8000
+```
+
+3) Run the same overload benchmark against both and compare:
+
+```bash
+python -m src.eval.overload_benchmark \
+  --url "http://localhost:8000/summary?symbol=BTCUSDT" \
+  --rps 100 \
+  --duration 60 \
+  --concurrency 50 \
+  --out benchmarks/overload.csv
+```
+
+Inspect `/metrics` for latency histograms, quality level counts, and SLO violations to see scheduler behavior under load.
 
 ## Failure modes and mitigations
 
