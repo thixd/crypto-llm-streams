@@ -188,6 +188,7 @@ LLM_ENABLED=true|false
 LLM_PROVIDER=mock
 LLM_LATENCY_MS=120
 LLM_CACHE_TTL_SEC=2
+OLLAMA_BASE_URL=http://localhost:11434
 ```
 
 ## Evaluation
@@ -287,7 +288,68 @@ The summarizer must return structured JSON validated by Pydantic:
 
 - `LLM_ENABLED=true` turns on the LLM path.
 - `LLM_PROVIDER=mock` uses a deterministic mock with configurable latency.
+- `LLM_PROVIDER=ollama` uses a local Ollama model (requires `LLM_MODEL`, optional `OLLAMA_BASE_URL`).
 - `LLM_CACHE_TTL_SEC` caches summaries per symbol to avoid request storms.
+
+### Ollama setup and sanity check
+
+1) Pull and run the model:
+
+```bash
+ollama run gemma3
+```
+
+2) Sanity-check Ollama is reachable:
+
+```bash
+curl http://localhost:11434/api/chat -d '{
+  "model": "gemma3",
+  "messages": [{"role": "user", "content": "Return JSON: {\"headline\":\"ok\",\"bullets\":[],\"risks\":[]}"}],
+  "stream": false,
+  "format": "json"
+}'
+```
+
+### Run the server and test
+
+```bash
+LLM_ENABLED=true LLM_PROVIDER=ollama LLM_MODEL=gemma3 uvicorn src.app.main:app --port 8000
+```
+
+```bash
+curl "http://localhost:8000/summary?symbol=BTCUSDT"
+```
+
+### Ollama sample output
+
+```json
+{
+  "symbol": "BTCUSDT",
+  "timestamp": "2026-02-10T17:24:57Z",
+  "price": 69669.995,
+  "return_1m": 4.133944391560007e-05,
+  "spread_bps": 0.0014353381243620458,
+  "volume_per_sec": 0.005318500000000001,
+  "anomaly": false,
+  "quality": "L2",
+  "summary": {
+    "headline": "BTCUSDT Sees Minor Price Increase and Steady Volume",
+    "bullets": [
+      "Price increased to 69669.995 within the last minute.",
+      "1-minute return was 4.133944391560007e-05.",
+      "Spread remains relatively tight at 0.0014353381243620458.",
+      "Volume per second is consistent at 0.005318500000000001."
+    ],
+    "risks": [
+      "Market volatility is always present.",
+      "Price could reverse direction quickly.",
+      "Spread changes could impact trading costs."
+    ]
+  },
+  "window_sec": 60.0,
+  "trade_count_60s": 20
+}
+```
 
 ### Compare LLM vs template under load
 
