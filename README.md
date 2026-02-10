@@ -14,19 +14,17 @@ This project explores a practical design pattern:
 ## Key features
 
 - Live streaming ingest via exchange websockets (trades + best bid/ask where available)
-- Sliding-window online features (NumPy ring buffers + O(1) incremental updates)
+- Sliding-window online features (ring buffers + O(1) incremental updates)
 - Structured summaries returned as validated JSON (Pydantic schema)
 - Low-latency serving using FastAPI (`/summary`, `/healthz`, `/metrics`)
 - Latency-aware scheduling
   - AIMD controller to adapt concurrency budget
   - Queue-aware admission control and graceful degradation:
-    - L2: full LLM summary
-    - L1: lightweight LLM summary (smaller prompt / fewer features)
+    - L2: LLM summary (when enabled)
     - L0: deterministic template fallback (no LLM)
 - Evaluation tooling
-  - load generator for burst/ramp scenarios
-  - replay mode from recorded NDJSON stream
-  - metrics: p50/p95/p99, throughput, SLO violations, degradation frequency
+  - overload benchmark + latency plot
+  - metrics: latency histogram, queue depth, SLO violations, quality level counts
 
 ## System overview
 
@@ -43,8 +41,7 @@ This project explores a practical design pattern:
 
 - Monitors latency and queue depth
 - Adjusts concurrency (AIMD)
-- Switches quality level (L2 -> L1 -> L0) under overload
-- Optionally rejects requests (429) when beyond safe limits
+- Switches quality level (L2 -> L0) under overload
 
 ## API
 
@@ -57,29 +54,29 @@ Example response shape:
 ```json
 {
   "symbol": "BTCUSDT",
-  "timestamp": "2026-02-03T12:34:56Z",
-  "quality_level": "L1",
-  "market_state": {
-    "mid_price": 43125.2,
-    "spread_bps": 0.8,
-    "return_60s": -0.0021,
-    "volatility_60s": 0.0047,
-    "trade_intensity_tps": 12.3,
-    "volume_per_sec": 4.8,
-    "imbalance": 0.12,
-    "anomaly": false
-  },
+  "timestamp": "2026-02-10T17:24:57Z",
+  "price": 69669.995,
+  "return_1m": 4.133944391560007e-05,
+  "spread_bps": 0.0014353381243620458,
+  "volume_per_sec": 0.005318500000000001,
+  "anomaly": false,
+  "quality": "L2",
   "summary": {
-    "headline": "BTC stable with slightly widening spread; mild sell pressure in last minute.",
+    "headline": "BTCUSDT Sees Minor Price Increase and Steady Volume",
     "bullets": [
-      "1m return -0.21%, volatility moderate vs 5m baseline",
-      "Spread increased to 0.8 bps; liquidity slightly thinner",
-      "Trade intensity 12.3 tps, net imbalance +0.12"
+      "Price increased to 69669.995 within the last minute.",
+      "1-minute return was 4.133944391560007e-05.",
+      "Spread remains relatively tight at 0.0014353381243620458.",
+      "Volume per second is consistent at 0.005318500000000001."
     ],
     "risks": [
-      "If spread continues widening, volatility spikes may follow in thin liquidity."
+      "Market volatility is always present.",
+      "Price could reverse direction quickly.",
+      "Spread changes could impact trading costs."
     ]
-  }
+  },
+  "window_sec": 60.0,
+  "trade_count_60s": 20
 }
 ```
 
@@ -110,26 +107,19 @@ Let `C` be the allowed number of concurrent summarization tasks:
 
 When overload is detected:
 
-- Degrade quality: L2 -> L1 -> L0
-- Optionally apply admission control (429) if queue exceeds a hard limit
+- Degrade quality: L2 -> L0
 - Serve cached summaries with short TTL to avoid request storms
 
 ## Repository structure
 
 ```
 src/
-  app/              # FastAPI app + routes + schemas
+  app/              # FastAPI app + routes
   ingest/           # websocket ingest + normalizer
-  features/         # ring buffers + online stats + feature engine
-  summarize/        # LLM client + prompt + template fallback
+  summarize/        # LLM client + template fallback + cache
   scheduler/        # AIMD controller + limiter + degrade logic
-  eval/             # load generator + replay + metrics analysis
-data/
-  raw/              # optional recorded NDJSON streams
-  parquet/          # Polars snapshots for offline analysis
-dashboards/
-  grafana.json
-tests/
+  eval/             # overload benchmark + plot
+benchmarks/
 ```
 
 ## Getting started
@@ -145,7 +135,7 @@ tests/
 python -m venv .venv
 source .venv/bin/activate
 pip install -U pip
-pip install -e ".[dev]"
+pip install -r requirements.txt
 ```
 
 ### Run the service
@@ -193,30 +183,13 @@ OLLAMA_BASE_URL=http://localhost:11434
 
 ## Evaluation
 
-### Load test
-
-```bash
-python -m src.eval.loadgen \
-  --url "http://localhost:8000/summary?symbol=BTCUSDT" \
-  --rps 50 \
-  --duration 60
-```
-
-### Replay mode (deterministic)
-
-Record NDJSON events for a time window and replay:
-
-```bash
-python -m src.eval.replay --input data/raw/sample.ndjson --speed 1.0
-```
-
 ### Metrics reported
 
 - Latency: p50, p95, p99
 - Throughput: successful responses per second
 - Error rates: 4xx and 5xx
 - SLO violations count
-- Quality level distribution (L2, L1, L0)
+- Quality level distribution (L2, L0)
 - Queue depth over time
 
 ## Milestone C: Scheduler + overload testing
@@ -382,23 +355,14 @@ Inspect `/metrics` for latency histograms, quality level counts, and SLO violati
 
 - Exchange disconnect: reconnect with backoff; mark symbols stale; serve cached summary
 - LLM timeout or slow: degrade to L0; reduce concurrency via AIMD
-- Backlog growth: admission control (429), increase cache TTL temporarily, reduce quality
 - Schema-invalid LLM output: enforce JSON schema validation; retry once then fallback
-
-## Roadmap
-
-- Add multi-exchange ingest and unified normalization
-- Persist feature snapshots to parquet (Polars) for offline analysis
-- Add a cost proxy metric (LLM calls per second, tokens per second) and cost-aware scheduling
-- Add anomaly detection module (CUSUM / z-score + regime labeling)
-- Add dashboard and alerting rules for SLO burn-rate
-
-## Notes and disclaimer
 
 ## Terminology
 
 ### Ring buffer
 
 A ring buffer (circular buffer) is a fixed-size queue that overwrites the oldest entries when it fills up. Here it is used to keep only the last N seconds of trade events in memory, enabling O(1) append and fast rolling-window feature computation without unbounded growth.
+
+## Notes and disclaimer
 
 This project is for systems and reliability exploration. It is not trading advice and is not intended to be a profitable strategy.
